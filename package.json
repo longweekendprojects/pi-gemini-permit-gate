@@ -1,0 +1,35 @@
+{
+  "name": "pi-gemini-permit-gate",
+  "version": "0.1.0",
+  "description": "A shared, fair concurrency gate for native Google AI Ultra requests in Pi.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "gemini",
+    "google-ai-ultra",
+    "concurrency",
+    "rate-limit",
+    "scheduling"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/longweekendprojects/pi-gemini-permit-gate"
+  },
+  "homepage": "https://github.com/longweekendprojects/pi-gemini-permit-gate#readme",
+  "bugs": {
+    "url": "https://github.com/longweekendprojects/pi-gemini-permit-gate/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

@@ -1,0 +1,464 @@
+// Google AI Ultra permit gate.
+//
+// Before a request to google-ai-ultra goes out, the session acquires a permit
+// from a local daemon that caps cross-session concurrency. When no permit is
+// available, the request waits locally rather than adding provider load.
+// Transient errors briefly throttle the gate, and a clean window raises
+// concurrency again. The gate does not proxy HTTP, touch credentials, or
+// modify provider payloads. Providers outside the configured map bypass it.
+//
+// Requests are scheduled round-robin across orchestration groups, so a session
+// that fans out many Gemini subagents gets one share overall rather than one per
+// child process. A subagent inherits its parent's group through
+// GEMINI_PERMIT_GATE_GROUP; set that variable by hand only to deliberately join
+// an existing group.
+//
+// Enabled by default. Opt out for a session:
+//   GEMINI_PERMIT_GATE_DISABLE=1 pi
+//
+// Tune the concurrency envelope (read by the daemon on first spawn):
+//   GEMINI_PERMIT_GATE_MAX=1 GEMINI_PERMIT_GATE_START=1 pi
+// Kill the daemon (it restarts on demand) after changing these:
+//   pkill -f gemini-permit-gate/permit-daemon.mjs
+//
+// Inspect the gate in-session:
+//   /gemini-permit
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { LOCAL_HOST, localAuthorization } from "./local-request-auth.mjs";
+
+const DISABLED = process.env.GEMINI_PERMIT_GATE_DISABLE === "1";
+const DEFAULT_PROVIDER_PORTS = new Map<string, number>([["google-ai-ultra", 8798]]);
+const BUILT_IN_GEMINI_PROVIDERS = new Set(DEFAULT_PROVIDER_PORTS.keys());
+
+export type ProviderPortConfig =
+  | { kind: "valid"; ports: Map<string, number> }
+  | { kind: "invalid"; blockedProviders: Set<string>; reason: string };
+export type GateDecision =
+  | { kind: "gate"; port: number }
+  | { kind: "bypass" }
+  | { kind: "block"; reason: string };
+
+// An explicit map replaces the defaults. A malformed map does not fall back to
+// a partial configuration: google-ai-ultra and names in that value remain
+// blocked until the configuration is fixed or the gate is disabled.
+function providersNamedIn(value: string): Set<string> {
+  const providers = new Set(BUILT_IN_GEMINI_PROVIDERS);
+  for (const entry of value.split(",")) {
+    const provider = entry.trim().match(/^([A-Za-z0-9][A-Za-z0-9._-]*)/)?.[1];
+    if (provider) providers.add(provider);
+  }
+  return providers;
+}
+
+export function parseProviderPorts(value: string | undefined): ProviderPortConfig {
+  if (value === undefined) return { kind: "valid", ports: new Map(DEFAULT_PROVIDER_PORTS) };
+  const ports = new Map<string, number>();
+  for (const entry of value.split(",")) {
+    const trimmed = entry.trim();
+    const match = trimmed.match(/^([A-Za-z0-9][A-Za-z0-9._-]*):(\d+)$/);
+    const port = match ? Number(match[2]) : NaN;
+    if (!match || !Number.isInteger(port) || port < 1 || port > 65535 || ports.has(match[1])) {
+      return { kind: "invalid", blockedProviders: providersNamedIn(value), reason: `Invalid GEMINI_PERMIT_GATE_PROVIDER_PORTS entry: ${trimmed ? JSON.stringify(trimmed) : "(empty entry)"}` };
+    }
+    ports.set(match[1], port);
+  }
+  return { kind: "valid", ports };
+}
+
+const PROVIDER_PORT_CONFIG = parseProviderPorts(process.env.GEMINI_PERMIT_GATE_PROVIDER_PORTS);
+const VERBOSE = process.env.GEMINI_PERMIT_GATE_VERBOSE === "1";
+const GROUP_ENV = "GEMINI_PERMIT_GATE_GROUP";
+function positiveEnvInt(name: string, fallback: number, minimum: number): number {
+  const parsed = Number.parseInt(process.env[name] || "", 10);
+  return Number.isFinite(parsed) ? Math.max(minimum, parsed) : fallback;
+}
+const ACQUIRE_WARNING_ATTEMPTS = positiveEnvInt("GEMINI_PERMIT_GATE_ACQUIRE_WARNING_ATTEMPTS", 600, 1);
+const ACQUIRE_RETRY_MS = positiveEnvInt("GEMINI_PERMIT_GATE_ACQUIRE_RETRY_MS", 500, 10);
+
+// Capture the inherited group once, at module load, before this process exports
+// its own. Honor it only in a recognized subagent child: any other process may
+// have picked the value up from an unrelated pi through the environment, and
+// trusting that would silently merge two independent top-level sessions into
+// one scheduling lane.
+const INHERITED_GROUP = process.env[GROUP_ENV];
+const IS_SUBAGENT_CHILD = process.env.PI_SUBAGENT_CHILD === "1";
+
+let activePermit: Permit | undefined;
+let sessionId = "unknown";
+let group = "unknown";
+
+// Scheduling identity is the session id, not the session pathname. Descendants
+// live under the root session's directory only in the default layout;
+// --session-dir, an explicit --session path, and --no-session all break that,
+// and a branched session gets a fresh id. getSessionId() is always present.
+//
+// Policy for session replacement in a live process: a subagent child keeps its
+// spawning root, so process lineage is preserved; a top-level session that runs
+// /new, /resume, or /fork becomes its own root, so replacing a session cannot
+// keep charging its work to a group the operator has moved on from.
+export function resolveGroup(ctx: any, inheritedGroup = INHERITED_GROUP, isSubagentChild = IS_SUBAGENT_CHILD): string {
+  const own = ctx.sessionManager.getSessionId();
+  if (isSubagentChild && inheritedGroup) return inheritedGroup;
+  return own;
+}
+
+export function gateDecision(provider: string | undefined, config = PROVIDER_PORT_CONFIG): GateDecision {
+  if (!provider) return { kind: "bypass" };
+  if (config.kind === "valid") {
+    const port = config.ports.get(provider);
+    return port ? { kind: "gate", port } : { kind: "bypass" };
+  }
+  return config.blockedProviders.has(provider) ? { kind: "block", reason: config.reason } : { kind: "bypass" };
+}
+
+function invalidConfigStatus(provider: string): string {
+  return `${providerLabel(provider)} gate: blocked; invalid GEMINI_PERMIT_GATE_PROVIDER_PORTS`;
+}
+
+function invalidConfigRecovery(reason: string): string {
+  return `${reason}. Fix GEMINI_PERMIT_GATE_PROVIDER_PORTS and restart Pi, or restart Pi with GEMINI_PERMIT_GATE_DISABLE=1 to bypass the gate.`;
+}
+
+function setGateStatus(ctx: any, provider: string | undefined, decision: GateDecision): void {
+  if (!ctx.hasUI) return;
+  // A ready gate stays silent; the footer shows the gate only while it waits, holds a permit, or is blocked.
+  if (decision.kind === "block") ctx.ui.setStatus("gemini-permit-gate", invalidConfigStatus(provider!));
+  else ctx.ui.setStatus("gemini-permit-gate", undefined);
+}
+
+let invalidConfigReported = false;
+function waitForAbort(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (isAborted(signal)) { resolve(); return; }
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+async function blockProviderRequest(ctx: ExtensionContext, provider: string, reason: string): Promise<void> {
+  try { ctx.ui.setStatus("gemini-permit-gate", invalidConfigStatus(provider)); } catch {}
+  if (!invalidConfigReported) {
+    invalidConfigReported = true;
+    const message = invalidConfigRecovery(reason);
+    try { if (ctx.hasUI) ctx.ui.notify(message, "error"); else process.stderr.write(`${message}\n`); } catch {}
+  }
+  let signal: AbortSignal | undefined;
+  try { signal = ctx.signal; } catch {}
+  await waitForAbort(signal);
+  try { ctx.ui?.setStatus?.("gemini-permit-gate", undefined); } catch {}
+}
+
+function providerLabel(provider: string): string {
+  return `Gemini (${provider})`;
+}
+
+function getJson<T = any>(port: number, pathName = "/health", timeoutMs = 1000): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const req = http.get(`http://${LOCAL_HOST}:${port}${pathName}`, { timeout: timeoutMs }, (res) => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { buf += c; });
+      res.on("end", () => { try { resolve(buf ? JSON.parse(buf) : undefined); } catch { resolve(undefined); } });
+    });
+    req.on("timeout", () => { req.destroy(); resolve(undefined); });
+    req.on("error", () => resolve(undefined));
+  });
+}
+
+export function postJson<T = any>(port: number, pathName: string, body: any, timeoutMs = 7200000, signal?: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(abortError()); return; }
+    const payload = JSON.stringify(body || {});
+    const authorization = localAuthorization();
+    const req = http.request(`http://${LOCAL_HOST}:${port}${pathName}`, {
+      method: "POST",
+      timeout: timeoutMs,
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload), ...(authorization ? { authorization } : {}) },
+    }, (res) => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { buf += c; });
+      res.on("end", () => {
+        try { resolve(buf ? JSON.parse(buf) : {}); } catch (err) { reject(err); }
+      });
+    });
+    // Attach the error listener first and reject before destroying, so a cancelled wait never
+    // surfaces as an uncaught exception that exits the agent process.
+    req.on("error", reject);
+    const abort = () => { reject(abortError()); req.destroy(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    req.on("timeout", () => req.destroy(new Error("permit acquire timed out")));
+    req.on("close", () => signal?.removeEventListener("abort", abort));
+    req.end(payload);
+  });
+}
+function abortError() { return Object.assign(new Error("permit acquisition aborted"), { name: "AbortError" }); }
+function isAborted(signal?: AbortSignal) { return signal?.aborted === true; }
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (isAborted(signal)) { reject(abortError()); return; }
+    const timer = setTimeout(done, ms);
+    const abort = () => { clearTimeout(timer); done(abortError()); };
+    function done(error?: Error) { signal?.removeEventListener("abort", abort); error ? reject(error) : resolve(); }
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+// The daemon must run under Node. Inside a compiled host such as Pi-Bolt, process.execPath is the
+// agent binary itself: spawning it with the daemon path starts a new agent session, which loads this
+// gate and spawns again, without end. Use process.execPath only when it is Node, else Node from PATH.
+export function resolveNodeBinary(execPath = process.execPath, searchPath = process.env.PATH ?? ""): string {
+  const isNode = (file: string) => /^node(\.exe)?$/i.test(path.basename(file));
+  if (isNode(execPath)) return execPath;
+  for (const dir of searchPath.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, process.platform === "win32" ? "node.exe" : "node");
+    try { fs.accessSync(candidate, fs.constants.X_OK); if (fs.statSync(candidate).isFile()) return candidate; } catch {}
+  }
+  throw new Error(`cannot start the permit daemon: ${execPath} is not Node and no node binary is on PATH`);
+}
+
+async function ensureDaemon(dir: string, port: number): Promise<void> {
+  if ((await getJson(port))?.ok) return;
+  const child = spawn(resolveNodeBinary(), [path.join(dir, "permit-daemon.mjs")], {
+    detached: true,
+    stdio: "ignore",
+    env: { ...process.env, GEMINI_PERMIT_GATE_PORT: String(port) },
+  });
+  child.unref();
+}
+
+type Permit = { permitId: string; port: number; renewTimer?: ReturnType<typeof setInterval> };
+type PermitPost = (port: number, pathName: string, body: any, timeoutMs: number) => Promise<any>;
+type AcquireOptions = {
+  warningAfterAttempts?: number;
+  retryMs?: number;
+  request?: (pathName: string, body: any, signal?: AbortSignal) => Promise<any>;
+  ensure?: (dir: string) => Promise<void>;
+  wait?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+  onUnavailable?: (message: string) => void;
+  release?: (port: number, permitId: string) => Promise<unknown>;
+  port?: number;
+  signal?: AbortSignal;
+};
+
+// Exported for a focused fail-closed test. Production callers use the defaults.
+export async function acquirePermitResponse(body: any, dir: string, options: AcquireOptions = {}): Promise<any> {
+  const warningAfterAttempts = options.warningAfterAttempts ?? ACQUIRE_WARNING_ATTEMPTS;
+  const retryMs = options.retryMs ?? ACQUIRE_RETRY_MS;
+  const signal = options.signal;
+  const port = options.port ?? 0;
+  const request = options.request ?? ((pathName, payload, requestSignal) => postJson(port, pathName, payload, 7200000, requestSignal));
+  const ensure = options.ensure ?? ((daemonDir) => ensureDaemon(daemonDir, port));
+  const release = options.release ?? ((releasePort, permitId) => postJson(releasePort, "/release", { permitId }, 5000));
+  const wait = options.wait ?? waitForRetry;
+  let warning: "unavailable" | "refused" | undefined;
+
+  // Pi's before_provider_request runner logs and swallows handler exceptions.
+  // Therefore failure must remain pending, not throw: returning control without
+  // a permit would let the native provider send the request ungated. Keep
+  // retrying across daemon restarts and report prolonged unavailability once.
+  for (let attempt = 1; ; attempt++) {
+    if (isAborted(signal)) throw abortError();
+    let res: any;
+    try { res = await request("/acquire", body, signal); } catch (error) {
+      if (isAborted(signal) || (error as Error)?.name === "AbortError") throw abortError();
+    }
+    if (res?.permitId) {
+      if (isAborted(signal)) {
+        await release(port, res.permitId).catch(() => {});
+        throw abortError();
+      }
+      return res;
+    }
+
+    if (!isAborted(signal) && warning !== "refused" && typeof res?.error === "string" && res.error) {
+      warning = "refused";
+      try { options.onUnavailable?.(`Gemini permit gate on port ${port} refused acquisition: ${res.error}. Provider request remains blocked.`); } catch {}
+    }
+    try { await ensure(dir); } catch {}
+    if (!warning && attempt >= warningAfterAttempts) {
+      warning = "unavailable";
+      try {
+        options.onUnavailable?.(`Gemini permit gate unavailable after ${attempt} attempts; provider request remains blocked`);
+      } catch {}
+    }
+    await wait(retryMs, signal);
+  }
+}
+
+export async function renewPermit(permit: Permit, post: PermitPost = postJson): Promise<void> {
+  try { await post(permit.port, "/renew", { permitId: permit.permitId }, 5000); } catch {
+    // A daemon restart loses lease state. The provider request already owns
+    // its permit, so release/error handling remains best-effort as before.
+  }
+}
+
+function startPermitRenewal(permitId: string, permitTtlMs: number, port: number): ReturnType<typeof setInterval> | undefined {
+  if (!Number.isFinite(permitTtlMs) || permitTtlMs <= 0) return undefined;
+  const renewEveryMs = Math.max(10, Math.min(60000, Math.floor(permitTtlMs / 3)));
+  const timer = setInterval(() => {
+    const permit = activePermit;
+    if (!permit || permit.permitId !== permitId || permit.port !== port) return;
+    void renewPermit(permit);
+  }, renewEveryMs);
+  timer.unref?.();
+  return timer;
+}
+
+async function acquirePermit(ctx: any, dir: string, provider: string, port: number): Promise<void> {
+  if (activePermit || isAborted(ctx.signal)) return;
+  const label = providerLabel(provider);
+  ctx.ui?.setStatus?.("gemini-permit-gate", `${label}: waiting for permit...`);
+  try {
+    const res = await acquirePermitResponse({ group, session: sessionId, cwd: ctx.cwd }, dir, {
+      port,
+      signal: ctx.signal,
+      onUnavailable: (message) => {
+        ctx.ui?.setStatus?.("gemini-permit-gate", `${label}: blocked; permit gate unavailable`);
+        ctx.ui?.notify?.(message, "error");
+      },
+    });
+    if (isAborted(ctx.signal)) {
+      await postJson(port, "/release", { permitId: res.permitId }, 5000).catch(() => {});
+      return;
+    }
+    const permitId = String(res.permitId);
+    activePermit = { permitId, port };
+    activePermit.renewTimer = startPermitRenewal(permitId, Number(res.permitTtlMs || 0), port);
+    const waited = Number(res.waitedMs || 0);
+    ctx.ui?.setStatus?.("gemini-permit-gate", waited > 1000 ? `${label}: permit after ${Math.round(waited / 1000)}s` : `${label}: permit active`);
+    if (VERBOSE) ctx.ui?.notify?.(`${label} permit granted after ${waited}ms`, "info");
+  } catch (error) {
+    if (!isAborted(ctx.signal) && (error as Error)?.name !== "AbortError") throw error;
+  } finally {
+    if (isAborted(ctx.signal)) ctx.ui?.setStatus?.("gemini-permit-gate", undefined);
+  }
+}
+
+export async function releaseGrantedPermit(permit: Permit, throttle: boolean, reason: string, cooldownMs: number | undefined, post: PermitPost = postJson): Promise<void> {
+  try {
+    await post(permit.port, throttle ? "/throttle" : "/release", { permitId: permit.permitId, reason, cooldownMs }, 5000);
+  } catch {
+    // The daemon may have restarted; do not block the session on release cleanup.
+  }
+}
+
+async function releasePermit(throttle: boolean, reason: string, cooldownMs?: number): Promise<void> {
+  const permit = activePermit;
+  if (!permit) return;
+  activePermit = undefined;
+  if (permit.renewTimer) clearInterval(permit.renewTimer);
+  await releaseGrantedPermit(permit, throttle, reason, cooldownMs);
+}
+
+type ProviderFailure = "rate-limit" | "overloaded";
+function classifyProviderFailure(message: any): ProviderFailure | undefined {
+  if (message?.stopReason !== "error" || !message?.errorMessage) return undefined;
+  const text = String(message.errorMessage);
+  // Plan and allowance failures are not transient, even alongside a status code.
+  if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|monthly google ai ultra allowance reached|is not available on the google ai ultra plan/i.test(text)) return undefined;
+  if (/overloaded|service unavailable|bad gateway|internal error|500|502|503|504/i.test(text)) return "overloaded";
+  if (/rate.?limit|rate_limit|too many requests|resource.?exhausted|429/i.test(text) && !/quota|billing|balance|insufficient/i.test(text)) return "rate-limit";
+  return undefined;
+}
+function cooldownForFailure(failure: ProviderFailure): number {
+  // Short pacing after a provider throttle. A cooldown stops every session, so
+  // it is charged to the whole machine: one transient must not cost minutes of
+  // queue time across every lane. Concurrency backoff, not a long freeze, is the
+  // real control, and Pi's own retry absorbs the occasional failure.
+  if (failure === "overloaded") return Number(process.env.GEMINI_PERMIT_GATE_OVERLOADED_COOLDOWN_MS || 8 * 1000);
+  return Number(process.env.GEMINI_PERMIT_GATE_RATE_LIMIT_COOLDOWN_MS || 10 * 1000);
+}
+
+// One pool's slice of /gemini-permit output, so the command body stays a plain
+// read of every mapped account.
+function formatPoolStatus(provider: string, port: number, health: any): string[] {
+  const header = `${provider} (127.0.0.1:${port}):`;
+  if (!health?.ok) return [`${header} daemon stopped (starts on the next ${provider} request).`];
+  const groupLines = (Object.entries(health.groups || {}) as [string, any][])
+    .sort((a, b) => Number(b[1].queued || 0) - Number(a[1].queued || 0))
+    .map(([id, g]) => {
+      const mark = id === group ? "*" : " ";
+      const wait = Math.round(Number(g.oldestWaitMs || 0) / 1000);
+      const sessions = Number(g.sessions?.length || 0);
+      return `    ${mark} ${id}: active ${g.active}, queued ${g.queued}${sessions > 1 ? ` (${sessions} sessions)` : ""}, granted ${g.granted}, oldest wait ${wait}s`;
+    });
+  return [
+    header,
+    `  concurrency ${health.current}/${health.max}, active ${health.active}, queued ${health.queued}`,
+    `  cooldown remaining ${Math.round(Number(health.cooldownMsRemaining || 0) / 1000)}s`,
+    `  granted ${health.granted}, released ${health.released}, throttles ${health.throttles}, expired ${health.expired}`,
+    `  peak active ${health.peakActive}, peak queued ${health.peakQueued}, peak wait ${Math.round(Number(health.peakOldestWaitMs || 0) / 1000)}s`,
+    groupLines.length ? "  Groups (one per top-level session; * = this session):" : "  Groups: none active",
+    ...groupLines,
+  ];
+}
+
+export default async function (pi: ExtensionAPI) {
+  if (DISABLED) return;
+
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+
+  pi.on("session_start", async (_event, ctx) => {
+    sessionId = ctx.sessionManager.getSessionId();
+    group = resolveGroup(ctx);
+    // Export unconditionally, before any provider check: a Claude or local-model
+    // parent still has to hand its group to Gemini children it spawns.
+    process.env[GROUP_ENV] = group;
+    const provider = ctx.model?.provider;
+    const decision = gateDecision(provider);
+    if (decision.kind === "gate") await ensureDaemon(dir, decision.port);
+    setGateStatus(ctx, provider, decision);
+  });
+
+  pi.on("model_select", async (event: any, ctx: any) => {
+    if (!ctx.hasUI) return;
+    const provider = event.model?.provider;
+    setGateStatus(ctx, provider, gateDecision(provider));
+  });
+
+  pi.on("before_provider_request", async (_event, ctx) => {
+    const provider = ctx.model?.provider;
+    const decision = gateDecision(provider);
+    if (!provider || decision.kind === "bypass") return undefined;
+    if (decision.kind === "block") {
+      await blockProviderRequest(ctx, provider, decision.reason);
+      return undefined;
+    }
+    await ensureDaemon(dir, decision.port);
+    await acquirePermit(ctx, dir, provider, decision.port);
+    return undefined;
+  });
+
+  pi.on("message_end", async (event, ctx) => {
+    if (!activePermit || event.message.role !== "assistant") return undefined;
+    const failure = classifyProviderFailure(event.message);
+    await releasePermit(!!failure, failure ? `assistant-${failure}` : "assistant-end", failure ? cooldownForFailure(failure) : undefined);
+    const provider = ctx.model?.provider;
+    setGateStatus(ctx, provider, gateDecision(provider));
+    return undefined;
+  });
+
+  pi.on("agent_end", async () => { await releasePermit(false, "agent-end"); });
+  pi.on("session_shutdown", async () => { await releasePermit(false, "session-shutdown"); });
+
+  pi.registerCommand("gemini-permit", {
+    description: "Show the Gemini permit gate status: /gemini-permit",
+    handler: async (_args, ctx) => {
+      if (PROVIDER_PORT_CONFIG.kind === "invalid") {
+        ctx.ui.notify(`Gemini permit gate configuration is invalid. ${invalidConfigRecovery(PROVIDER_PORT_CONFIG.reason)}`, "error");
+        return;
+      }
+      const poolLines = (await Promise.all(
+        [...PROVIDER_PORT_CONFIG.ports].map(async ([provider, port]) => formatPoolStatus(provider, port, await getJson(port, "/health"))),
+      )).flat();
+      ctx.ui.notify(["Gemini permit pools:", ...poolLines].join("\n"), "info");
+    },
+  });
+}
