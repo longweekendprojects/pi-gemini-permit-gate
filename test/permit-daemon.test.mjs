@@ -250,29 +250,32 @@ test("shipped defaults keep several requests in flight and report version 3 heal
   const { startedAt, ...health } = await getHealth(daemon.port);
   assert.equal(new Date(startedAt).toISOString(), startedAt);
   assert.deepEqual(health, {
-    ok: true, version: 3, active: 0, min: 2, absoluteMin: 1, current: 3, max: 6,
+    ok: true, version: 3, active: 0, min: 2, absoluteMin: 1, current: 6, max: 12,
     incident: false, recentThrottles: 0, cooldownMsRemaining: 0, queued: 0, oldestWaitMs: 0, groups: {},
     granted: 0, released: 0, cancelled: 0, expired: 0, throttles: 0, peakActive: 0, peakQueued: 0,
     peakOldestWaitMs: 0, localRejectionsByStatus: {}, localControlPostsWithoutValidToken: 0,
   });
 
-  // Three concurrent holders must all be granted without any queueing.
+  // Six concurrent holders must all be granted without any queueing.
   const holders = await Promise.all([
     acquire(daemon.port, "root-a"),
     acquire(daemon.port, "root-b"),
     acquire(daemon.port, "root-c"),
+    acquire(daemon.port, "root-d"),
+    acquire(daemon.port, "root-e"),
+    acquire(daemon.port, "root-f"),
   ]);
   for (const holder of holders) assert.equal(holder.status, 200);
   const busy = await getHealth(daemon.port);
-  assert.equal(busy.active, 3);
+  assert.equal(busy.active, 6);
   assert.equal(busy.queued, 0);
-  assert.equal(busy.peakActive, 3);
+  assert.equal(busy.peakActive, 6);
 
   for (const holder of holders) await release(daemon.port, holder.body.permitId);
 });
 
 test("an isolated failure respects the throughput floor; a sustained outage backs off past it", async (t) => {
-  const daemon = await startDaemon();
+  const daemon = await startDaemon({ GEMINI_PERMIT_GATE_START: "3" });
   t.after(() => daemon.stop());
 
   const throttle = () => request(daemon.port, "POST", "/throttle", { reason: "overloaded", cooldownMs: 8000 });
@@ -298,7 +301,7 @@ test("an isolated failure respects the throughput floor; a sustained outage back
 });
 
 test("incident mode clears after a quiet window and a throttle never raises concurrency", async (t) => {
-  const daemon = await startDaemon({ GEMINI_PERMIT_GATE_INCIDENT_WINDOW_MS: "1000" });
+  const daemon = await startDaemon({ GEMINI_PERMIT_GATE_START: "3", GEMINI_PERMIT_GATE_INCIDENT_WINDOW_MS: "1000" });
   t.after(() => daemon.stop());
 
   for (let i = 0; i < 3; i++) {

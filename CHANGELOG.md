@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Raise the default Gemini permit pool from 3/6 to 6/12 (initial concurrency 6, ceiling 12).
+
 ## 0.1.0
 
 - Add a fair local permit queue for Google AI Ultra requests in Pi.

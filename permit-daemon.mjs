@@ -18,7 +18,7 @@ const PORT = parseInt(process.env.GEMINI_PERMIT_GATE_PORT || "8798", 10);
 // a single serialized stream. Throttles walk concurrency down toward MIN and
 // clean windows walk it back up toward MAX.
 const MIN = Math.max(1, parseInt(process.env.GEMINI_PERMIT_GATE_MIN || "2", 10));
-const MAX = Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_MAX || "6", 10));
+const MAX = Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_MAX || "12", 10));
 // MIN protects throughput against a service-time spike. It must not protect
 // throughput against a provider outage: when failures are sustained, continuing
 // to push two requests at a failing provider produces neither completed work nor
@@ -32,7 +32,7 @@ const INCIDENT_MAX_COOLDOWN_MS = Math.max(1000, parseInt(process.env.GEMINI_PERM
 // Ramping back up mid-incident is what produced the observed 2->3->2 flapping,
 // so recovery demands a longer quiet period than an ordinary clean window.
 const INCIDENT_RECOVERY_FACTOR = Math.max(1, parseInt(process.env.GEMINI_PERMIT_GATE_INCIDENT_RECOVERY_FACTOR || "3", 10));
-let current = Math.min(MAX, Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_START || "3", 10)));
+let current = Math.min(MAX, Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_START || "6", 10)));
 // A cooldown pauses every lane, so it is priced in seconds. Provider faults are
 // retried; queue time is not recoverable.
 const COOLDOWN_MS = Math.max(1000, parseInt(process.env.GEMINI_PERMIT_GATE_COOLDOWN_MS || "5000", 10));
