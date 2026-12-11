@@ -32,6 +32,8 @@ Live clients renew their permits. The daemon reclaims abandoned permits after fi
 | `GEMINI_PERMIT_GATE_ABSOLUTE_MIN` | `1` | Concurrency floor during an incident. |
 | `GEMINI_PERMIT_GATE_START` | `6` | Initial concurrency, bounded by the floor and ceiling. |
 | `GEMINI_PERMIT_GATE_MAX` | `12` | Concurrency ceiling. |
+| `GEMINI_PERMIT_GATE_MODEL_RPM` | `54` | Per-model sliding-window request cap per window (90% of Google's 60 RPM ceiling). Set to `0` to disable. |
+| `GEMINI_PERMIT_GATE_MODEL_RPM_WINDOW_MS` | `60000` | Sliding window duration in milliseconds for per-model RPM pacing. |
 | `GEMINI_PERMIT_GATE_INCIDENT_THRESHOLD` | `3` | Number of failures that trigger incident mode within the incident window. |
 | `GEMINI_PERMIT_GATE_INCIDENT_WINDOW_MS` | `120000` | Window in which failures count toward an incident. |
 | `GEMINI_PERMIT_GATE_INCIDENT_MAX_COOLDOWN_MS` | `60000` | Cooldown ceiling during an incident. |

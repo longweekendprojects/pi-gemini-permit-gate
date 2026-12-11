@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Add a per-model sliding-window RPM pacer (default 54 requests per 60 seconds, 90% of Google's 60 RPM per-model cap) without head-of-line blocking other Gemini models.
+- Tighten a model's cap automatically if Google reports a lower `limit: N requests per minute` 429, and display per-model RPM usage in `/health` and `/gemini-permit`.
+
 ## 0.1.1
 
 - Raise the default Gemini permit pool from 3/6 to 6/12 (initial concurrency 6, ceiling 12).

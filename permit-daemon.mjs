@@ -45,6 +45,12 @@ const INCREASE_AFTER_MS = Math.max(10000, parseInt(process.env.GEMINI_PERMIT_GAT
 // long. Live clients renew while their provider request runs, so request age
 // alone never creates a second concurrent grant.
 const PERMIT_TTL_MS = Math.max(0, parseInt(process.env.GEMINI_PERMIT_GATE_PERMIT_TTL_MS || "300000", 10));
+// Google AI Ultra enforces per-model requests-per-minute limits (for example,
+// 60 RPM on gemini-4-carbon) across the whole account. Pacing each model to 90%
+// of that ceiling prevents fast tool-call fanouts from tripping 429s while
+// leaving headroom for other machines on the same account. Set to 0 to disable.
+const MODEL_RPM = Math.max(0, parseInt(process.env.GEMINI_PERMIT_GATE_MODEL_RPM || "54", 10));
+const MODEL_RPM_WINDOW_MS = Math.max(100, parseInt(process.env.GEMINI_PERMIT_GATE_MODEL_RPM_WINDOW_MS || "60000", 10));
 const LOG = path.join(localAuthDirectory(), "permit-daemon.log");
 const { rejectLocalRequest, stats: localAuthStats, directory: tokenDirectory } = localRequestGuard(log);
 
@@ -60,9 +66,11 @@ const stats = {
   peakOldestWaitMs: 0,
 };
 
-const active = new Map(); // permitId -> {group, session, grantedAt, renewedAt}
+const active = new Map(); // permitId -> {group, session, model, grantedAt, renewedAt}
 const lanes = new Map(); // group -> request[]
 const grantsByGroup = new Map(); // group -> cumulative grants, for round-robin fairness auditing
+const modelGrants = new Map(); // model -> grant timestamps inside MODEL_RPM_WINDOW_MS
+const modelCaps = new Map(); // model -> tightened RPM cap learned from provider 429s
 const rr = [];
 let cooldownUntil = 0;
 let lastThrottleAt = 0;
@@ -74,8 +82,55 @@ function incidentActive(now = Date.now()) {
   while (throttleTimes.length && throttleTimes[0] < cutoff) throttleTimes.shift();
   return throttleTimes.length >= INCIDENT_THRESHOLD;
 }
+function normalizeModel(value) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed || undefined;
+}
+function capForModel(model) {
+  if (!model || !MODEL_RPM) return 0;
+  return modelCaps.get(model) ?? MODEL_RPM;
+}
+function pruneModelGrants(model, now = Date.now()) {
+  const times = modelGrants.get(model);
+  if (!times) return undefined;
+  const cutoff = now - MODEL_RPM_WINDOW_MS;
+  while (times.length && times[0] <= cutoff) times.shift();
+  if (!times.length) {
+    modelGrants.delete(model);
+    return undefined;
+  }
+  return times;
+}
+function modelWaitMs(model, now = Date.now()) {
+  const cap = capForModel(model);
+  if (!cap) return 0;
+  const times = pruneModelGrants(model, now);
+  if (!times || times.length < cap) return 0;
+  return Math.max(1, times[0] + MODEL_RPM_WINDOW_MS - now);
+}
+function recordModelGrant(model, now = Date.now()) {
+  if (!model || !MODEL_RPM) return;
+  let times = pruneModelGrants(model, now);
+  if (!times) {
+    times = [];
+    modelGrants.set(model, times);
+  }
+  times.push(now);
+}
+function tightenModelCap(model, reportedRpm) {
+  if (!model || !MODEL_RPM) return;
+  const rpm = Number(reportedRpm);
+  if (!Number.isFinite(rpm) || rpm < 1) return;
+  const next = Math.max(1, Math.min(MODEL_RPM, Math.floor(rpm * 0.9)));
+  const prev = capForModel(model);
+  if (next < prev) {
+    modelCaps.set(model, next);
+    log(`model(${model}): tightened RPM cap ${prev} -> ${next} from provider limit ${rpm}/min`);
+  }
+}
 let lastIncreaseAt = Date.now();
 let pumpTimer;
+let pumpAt = Infinity;
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] [:${PORT}] ${args.map(String).join(" ")}\n`;
@@ -114,19 +169,35 @@ function snapshot() {
   }
   for (const info of active.values()) ensure(info.group).active++;
   for (const g of grantsByGroup.keys()) ensure(g);
+  const models = {};
+  const seenModels = new Set([...modelGrants.keys(), ...modelCaps.keys()]);
+  for (const q of lanes.values()) {
+    for (const r of q) if (r.model) seenModels.add(r.model);
+  }
+  for (const info of active.values()) if (info.model) seenModels.add(info.model);
+  for (const model of seenModels) {
+    const times = pruneModelGrants(model, now);
+    models[model] = { used: times ? times.length : 0, limit: capForModel(model), waitMs: modelWaitMs(model, now) };
+  }
   stats.peakQueued = Math.max(stats.peakQueued, queued);
   stats.peakOldestWaitMs = Math.max(stats.peakOldestWaitMs, oldestWaitMs);
-  return { queued, oldestWaitMs, groups };
+  return { queued, oldestWaitMs, groups, modelRpm: MODEL_RPM, modelRpmWindowMs: MODEL_RPM_WINDOW_MS, models };
 }
 function schedulePump(ms) {
-  if (pumpTimer) return;
-  pumpTimer = setTimeout(() => { pumpTimer = undefined; pump(); }, Math.max(0, ms));
+  const delayMs = Math.max(0, ms);
+  const target = Date.now() + delayMs;
+  if (pumpTimer) {
+    if (target >= pumpAt) return;
+    clearTimeout(pumpTimer);
+  }
+  pumpAt = target;
+  pumpTimer = setTimeout(() => { pumpTimer = undefined; pumpAt = Infinity; pump(); }, delayMs);
 }
 // Queues are keyed by orchestration group, not by session. A parent and every
 // subagent it spawns share one queue, so a wide fanout can no longer create
 // extra scheduling identities and outvote another top-level session.
-function enqueue(group, session, res) {
-  const req = { group, session, enqueuedAt: Date.now(), res, done: false };
+function enqueue(group, session, model, res) {
+  const req = { group, session, model, enqueuedAt: Date.now(), res, done: false };
   let q = lanes.get(group);
   if (!q) { q = []; lanes.set(group, q); }
   q.push(req);
@@ -153,27 +224,56 @@ function enqueue(group, session, res) {
   res.on("close", req.cancel);
   pump();
 }
+function takeEligibleRequest(q, now) {
+  let minWait = Infinity;
+  for (let i = 0; i < q.length; i++) {
+    const req = q[i];
+    if (req.done) { q.splice(i, 1); i--; continue; }
+    const wait = modelWaitMs(req.model, now);
+    if (wait === 0) { q.splice(i, 1); return { req, wait: 0 }; }
+    if (wait < minWait) minWait = wait;
+  }
+  return { req: undefined, wait: minWait };
+}
 function pump() {
-  const pause = cooldownUntil - Date.now();
+  const now = Date.now();
+  const pause = cooldownUntil - now;
   if (pause > 0) { schedulePump(pause); return; }
+  let minRpmWait = Infinity;
   while (active.size < current && rr.length) {
-    const group = rr.shift();
-    const q = lanes.get(group);
-    if (!q || !q.length) continue;
-    const req = q.shift();
-    if (q.length) rr.push(group);
-    else lanes.delete(group);
-    if (req.done) continue;
-    req.done = true;
-    const permitId = crypto.randomUUID();
-    const grantedAt = Date.now();
-    req.permitId = permitId;
-    active.set(permitId, { group, session: req.session, grantedAt, renewedAt: grantedAt });
-    stats.granted++;
-    grantsByGroup.set(group, (grantsByGroup.get(group) || 0) + 1);
-    stats.peakActive = Math.max(stats.peakActive, active.size);
-    req.res.once("finish", () => { req.responseFinished = true; req.res.removeListener("close", req.cancel); });
-    json(req.res, 200, { ok: true, permitId, waitedMs: Date.now() - req.enqueuedAt, current, max: MAX, permitTtlMs: PERMIT_TTL_MS });
+    let grantedInPass = false;
+    let checked = 0;
+    const totalGroups = rr.length;
+    while (checked < totalGroups && active.size < current && rr.length) {
+      checked++;
+      const group = rr.shift();
+      const q = lanes.get(group);
+      if (!q || !q.length) { lanes.delete(group); continue; }
+      const { req, wait } = takeEligibleRequest(q, now);
+      if (!q.length) lanes.delete(group);
+      else rr.push(group);
+      if (!req) {
+        if (wait < minRpmWait) minRpmWait = wait;
+        continue;
+      }
+      req.done = true;
+      const permitId = crypto.randomUUID();
+      const grantedAt = Date.now();
+      req.permitId = permitId;
+      active.set(permitId, { group, session: req.session, model: req.model, grantedAt, renewedAt: grantedAt });
+      recordModelGrant(req.model, grantedAt);
+      stats.granted++;
+      grantsByGroup.set(group, (grantsByGroup.get(group) || 0) + 1);
+      stats.peakActive = Math.max(stats.peakActive, active.size);
+      req.res.once("finish", () => { req.responseFinished = true; req.res.removeListener("close", req.cancel); });
+      json(req.res, 200, { ok: true, permitId, waitedMs: grantedAt - req.enqueuedAt, current, max: MAX, permitTtlMs: PERMIT_TTL_MS });
+      grantedInPass = true;
+      break;
+    }
+    if (!grantedInPass) break;
+  }
+  if (active.size < current && rr.length && Number.isFinite(minRpmWait)) {
+    schedulePump(minRpmWait);
   }
 }
 function maybeIncrease() {
@@ -261,7 +361,8 @@ const server = http.createServer(async (req, res) => {
     // A client that predates grouping sends only a session; treat it as its own
     // group so an older session still schedules fairly against grouped ones.
     const group = String(b.group || session);
-    enqueue(group, session, res);
+    const model = normalizeModel(b.model);
+    enqueue(group, session, model, res);
     return;
   }
   if (req.method === "POST" && req.url === "/renew") {
@@ -276,6 +377,8 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && req.url === "/throttle") {
     const b = await body(req);
+    const model = normalizeModel(b.model) ?? active.get(b.permitId)?.model;
+    tightenModelCap(model, b.reportedRpm);
     // Set cooldown before releasing the permit so no queued request can slip
     // through in the tiny window between release and throttle.
     throttle(String(b.reason || "unknown"), b.cooldownMs);
@@ -291,7 +394,7 @@ server.on("error", (err) => {
   log("server error", err.message);
   process.exit(1);
 });
-server.listen(PORT, LOCAL_HOST, () => log(`permit daemon listening on ${LOCAL_HOST}:${PORT}; concurrency ${current}/${MAX}; cooldown<=${MAX_COOLDOWN_MS}ms; permitTtl ${PERMIT_TTL_MS}ms; token directory ${JSON.stringify(tokenDirectory)}`));
+server.listen(PORT, LOCAL_HOST, () => log(`permit daemon listening on ${LOCAL_HOST}:${PORT}; concurrency ${current}/${MAX}; modelRpm ${MODEL_RPM}/${MODEL_RPM_WINDOW_MS}ms; cooldown<=${MAX_COOLDOWN_MS}ms; permitTtl ${PERMIT_TTL_MS}ms; token directory ${JSON.stringify(tokenDirectory)}`));
 const sweepTimer = setInterval(sweepStalePermits, 30000);
 if (sweepTimer.unref) sweepTimer.unref();
 function gracefulExit() {

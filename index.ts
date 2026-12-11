@@ -233,7 +233,7 @@ async function ensureDaemon(dir: string, port: number): Promise<void> {
   child.unref();
 }
 
-type Permit = { permitId: string; port: number; renewTimer?: ReturnType<typeof setInterval> };
+type Permit = { permitId: string; port: number; model?: string; renewTimer?: ReturnType<typeof setInterval> };
 type PermitPost = (port: number, pathName: string, body: any, timeoutMs: number) => Promise<any>;
 type AcquireOptions = {
   warningAfterAttempts?: number;
@@ -314,9 +314,10 @@ function startPermitRenewal(permitId: string, permitTtlMs: number, port: number)
 async function acquirePermit(ctx: any, dir: string, provider: string, port: number): Promise<void> {
   if (activePermit || isAborted(ctx.signal)) return;
   const label = providerLabel(provider);
+  const model = typeof ctx.model?.id === "string" && ctx.model.id.trim() ? ctx.model.id.trim() : undefined;
   ctx.ui?.setStatus?.("gemini-permit-gate", `${label}: waiting for permit...`);
   try {
-    const res = await acquirePermitResponse({ group, session: sessionId, cwd: ctx.cwd }, dir, {
+    const res = await acquirePermitResponse({ group, session: sessionId, cwd: ctx.cwd, ...(model ? { model } : {}) }, dir, {
       port,
       signal: ctx.signal,
       onUnavailable: (message) => {
@@ -329,7 +330,7 @@ async function acquirePermit(ctx: any, dir: string, provider: string, port: numb
       return;
     }
     const permitId = String(res.permitId);
-    activePermit = { permitId, port };
+    activePermit = { permitId, port, model };
     activePermit.renewTimer = startPermitRenewal(permitId, Number(res.permitTtlMs || 0), port);
     const waited = Number(res.waitedMs || 0);
     ctx.ui?.setStatus?.("gemini-permit-gate", waited > 1000 ? `${label}: permit after ${Math.round(waited / 1000)}s` : `${label}: permit active`);
@@ -341,23 +342,33 @@ async function acquirePermit(ctx: any, dir: string, provider: string, port: numb
   }
 }
 
-export async function releaseGrantedPermit(permit: Permit, throttle: boolean, reason: string, cooldownMs: number | undefined, post: PermitPost = postJson): Promise<void> {
+export async function releaseGrantedPermit(permit: Permit, throttle: boolean, reason: string, cooldownMs: number | undefined, post: PermitPost = postJson, reportedRpm?: number): Promise<void> {
   try {
-    await post(permit.port, throttle ? "/throttle" : "/release", { permitId: permit.permitId, reason, cooldownMs }, 5000);
+    const payload = throttle
+      ? { permitId: permit.permitId, reason, cooldownMs, ...(permit.model ? { model: permit.model } : {}), ...(reportedRpm ? { reportedRpm } : {}) }
+      : { permitId: permit.permitId, reason, cooldownMs };
+    await post(permit.port, throttle ? "/throttle" : "/release", payload, 5000);
   } catch {
     // The daemon may have restarted; do not block the session on release cleanup.
   }
 }
 
-async function releasePermit(throttle: boolean, reason: string, cooldownMs?: number): Promise<void> {
+async function releasePermit(throttle: boolean, reason: string, cooldownMs?: number, reportedRpm?: number): Promise<void> {
   const permit = activePermit;
   if (!permit) return;
   activePermit = undefined;
   if (permit.renewTimer) clearInterval(permit.renewTimer);
-  await releaseGrantedPermit(permit, throttle, reason, cooldownMs);
+  await releaseGrantedPermit(permit, throttle, reason, cooldownMs, postJson, reportedRpm);
 }
 
 type ProviderFailure = "rate-limit" | "overloaded";
+export function parseReportedRpm(message: any): number | undefined {
+  if (message?.stopReason !== "error" || !message?.errorMessage) return undefined;
+  const match = String(message.errorMessage).match(/\blimit:\s*(\d+)\s+requests?\s+per\s+minute\b/i);
+  if (!match) return undefined;
+  const rpm = Number.parseInt(match[1], 10);
+  return Number.isFinite(rpm) && rpm > 0 ? rpm : undefined;
+}
 function classifyProviderFailure(message: any): ProviderFailure | undefined {
   if (message?.stopReason !== "error" || !message?.errorMessage) return undefined;
   const text = String(message.errorMessage);
@@ -389,12 +400,19 @@ function formatPoolStatus(provider: string, port: number, health: any): string[]
       const sessions = Number(g.sessions?.length || 0);
       return `    ${mark} ${id}: active ${g.active}, queued ${g.queued}${sessions > 1 ? ` (${sessions} sessions)` : ""}, granted ${g.granted}, oldest wait ${wait}s`;
     });
+  const modelLines = Object.entries(health.models || {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, m]: [string, any]) => {
+      const wait = Number(m?.waitMs || 0) > 0 ? `, next slot ${Math.ceil(Number(m.waitMs) / 1000)}s` : "";
+      return `    ${id}: ${m?.used ?? 0}/${m?.limit ?? 0} rpm${wait}`;
+    });
   return [
     header,
     `  concurrency ${health.current}/${health.max}, active ${health.active}, queued ${health.queued}`,
     `  cooldown remaining ${Math.round(Number(health.cooldownMsRemaining || 0) / 1000)}s`,
     `  granted ${health.granted}, released ${health.released}, throttles ${health.throttles}, expired ${health.expired}`,
     `  peak active ${health.peakActive}, peak queued ${health.peakQueued}, peak wait ${Math.round(Number(health.peakOldestWaitMs || 0) / 1000)}s`,
+    ...(modelLines.length ? ["  Models (sliding 60s window):", ...modelLines] : []),
     groupLines.length ? "  Groups (one per top-level session; * = this session):" : "  Groups: none active",
     ...groupLines,
   ];
@@ -439,7 +457,8 @@ export default async function (pi: ExtensionAPI) {
   pi.on("message_end", async (event, ctx) => {
     if (!activePermit || event.message.role !== "assistant") return undefined;
     const failure = classifyProviderFailure(event.message);
-    await releasePermit(!!failure, failure ? `assistant-${failure}` : "assistant-end", failure ? cooldownForFailure(failure) : undefined);
+    const reportedRpm = failure === "rate-limit" ? parseReportedRpm(event.message) : undefined;
+    await releasePermit(!!failure, failure ? `assistant-${failure}` : "assistant-end", failure ? cooldownForFailure(failure) : undefined, reportedRpm);
     const provider = ctx.model?.provider;
     setGateStatus(ctx, provider, gateDecision(provider));
     return undefined;

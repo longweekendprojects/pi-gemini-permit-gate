@@ -1,6 +1,6 @@
 {
   "name": "pi-gemini-permit-gate",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A shared, fair concurrency gate for native Google AI Ultra requests in Pi.",
   "type": "module",
   "license": "MIT",

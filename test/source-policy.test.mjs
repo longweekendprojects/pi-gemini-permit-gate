@@ -10,6 +10,7 @@ import permitGate, {
   acquirePermitResponse,
   gateDecision,
   parseProviderPorts,
+  parseReportedRpm,
   releaseGrantedPermit,
   renewPermit,
   resolveGroup,
@@ -319,4 +320,16 @@ test("aborting an acquire stops the in-flight request and retry loop", async () 
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(requests, 1);
+});
+
+test("parseReportedRpm extracts Google per-minute limits from 429 error messages", () => {
+  assert.equal(
+    parseReportedRpm({
+      stopReason: "error",
+      errorMessage: "429 Rate limit exceeded for model gemini-4-carbon (limit: 60 requests per minute). Please retry in 29s or upgrade your tier at https://ai.dev/rate-limit.",
+    }),
+    60,
+  );
+  assert.equal(parseReportedRpm({ stopReason: "error", errorMessage: "Monthly Google AI Ultra allowance reached" }), undefined);
+  assert.equal(parseReportedRpm({ stopReason: "stop", errorMessage: "limit: 60 requests per minute" }), undefined);
 });

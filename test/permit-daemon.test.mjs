@@ -61,7 +61,7 @@ function request(port, method, pathname, payload, extraHeaders = {}) {
 }
 
 const getHealth = (port) => request(port, "GET", "/health").then((response) => response.body);
-const acquire = (port, group, session = group) => request(port, "POST", "/acquire", { group, session });
+const acquire = (port, group, session = group, model) => request(port, "POST", "/acquire", { group, session, ...(model ? { model } : {}) });
 const renew = (port, permitId) => request(port, "POST", "/renew", { permitId });
 const release = (port, permitId) => request(port, "POST", "/release", { permitId });
 const readDaemonLog = (home) => fs.readFile(path.join(home, "agent", "gemini-permit-gate", "permit-daemon.log"), "utf8");
@@ -252,6 +252,7 @@ test("shipped defaults keep several requests in flight and report version 3 heal
   assert.deepEqual(health, {
     ok: true, version: 3, active: 0, min: 2, absoluteMin: 1, current: 6, max: 12,
     incident: false, recentThrottles: 0, cooldownMsRemaining: 0, queued: 0, oldestWaitMs: 0, groups: {},
+    modelRpm: 54, modelRpmWindowMs: 60000, models: {},
     granted: 0, released: 0, cancelled: 0, expired: 0, throttles: 0, peakActive: 0, peakQueued: 0,
     peakOldestWaitMs: 0, localRejectionsByStatus: {}, localControlPostsWithoutValidToken: 0,
   });
@@ -490,4 +491,63 @@ test("a second daemon on the same port exits cleanly without replacing the first
   const result = await exited(second);
   assert.equal(result.code, 0);
   assert.equal((await getHealth(daemon.port)).ok, true);
+});
+
+test("per-model sliding-window RPM paces one model without blocking another model", async (t) => {
+  const daemon = await startDaemon({
+    GEMINI_PERMIT_GATE_MIN: "4",
+    GEMINI_PERMIT_GATE_START: "4",
+    GEMINI_PERMIT_GATE_MAX: "4",
+    GEMINI_PERMIT_GATE_MODEL_RPM: "2",
+    GEMINI_PERMIT_GATE_MODEL_RPM_WINDOW_MS: "350",
+  });
+  t.after(() => daemon.stop());
+
+  const first = await acquire(daemon.port, "g1", "s1", "gemini-4-carbon");
+  const second = await acquire(daemon.port, "g1", "s2", "gemini-4-carbon");
+  await release(daemon.port, first.body.permitId);
+  await release(daemon.port, second.body.permitId);
+
+  // Third carbon request must wait for the 350ms sliding window even though concurrency slots are free.
+  const startedWait = Date.now();
+  const thirdCarbon = acquire(daemon.port, "g1", "s3", "gemini-4-carbon");
+  await waitForQueued(daemon.port, 1);
+
+  // A neon request in the same group must bypass the RPM-paced carbon request immediately.
+  const neon = await acquire(daemon.port, "g1", "s4", "gemini-4-neon");
+  assert.equal(neon.status, 200);
+  assert.ok(neon.body.waitedMs < 150, `different model was blocked by carbon RPM (${neon.body.waitedMs}ms)`);
+  await release(daemon.port, neon.body.permitId);
+
+  const grantedCarbon = await thirdCarbon;
+  assert.equal(grantedCarbon.status, 200);
+  assert.ok(Date.now() - startedWait >= 250, "carbon grant did not wait for the sliding window");
+  await release(daemon.port, grantedCarbon.body.permitId);
+
+  const health = await getHealth(daemon.port);
+  assert.equal(health.modelRpm, 2);
+  assert.equal(health.models["gemini-4-carbon"].limit, 2);
+  assert.equal(health.models["gemini-4-neon"].limit, 2);
+});
+
+test("throttle with reportedRpm tightens only the reported model cap", async (t) => {
+  const daemon = await startDaemon({
+    GEMINI_PERMIT_GATE_MIN: "2",
+    GEMINI_PERMIT_GATE_START: "2",
+    GEMINI_PERMIT_GATE_MAX: "2",
+    GEMINI_PERMIT_GATE_MODEL_RPM: "54",
+  });
+  t.after(() => daemon.stop());
+
+  const permit = await acquire(daemon.port, "g1", "s1", "gemini-4-hydrogen");
+  await request(daemon.port, "POST", "/throttle", {
+    permitId: permit.body.permitId,
+    reason: "assistant-rate-limit",
+    cooldownMs: 1000,
+    reportedRpm: 30,
+  });
+
+  const health = await getHealth(daemon.port);
+  assert.equal(health.models["gemini-4-hydrogen"].limit, 27);
+  assert.equal(health.modelRpm, 54);
 });
