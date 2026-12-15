@@ -378,7 +378,11 @@ function classifyProviderFailure(message: any): ProviderFailure | undefined {
   // Plan and allowance failures are not transient, even alongside a status code.
   if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|monthly google ai ultra allowance reached|is not available on the google ai ultra plan|(?:weekly|five[- ]hour|5[- ]hour) limit/i.test(text)) return undefined;
   if (/overloaded|service unavailable|bad gateway|internal error|high demand|capacity exhausted|500|502|503|504/i.test(text)) return "overloaded";
-  if (/rate.?limit|rate_limit|too many requests|resource.?exhausted|429/i.test(text) && !/quota|billing|balance|insufficient/i.test(text)) return "rate-limit";
+  // Strip Google's generic "(e.g. check quota)" parenthetical so transient
+  // RESOURCE_EXHAUSTED (HTTP 429) responses still trigger rate-limit backoff,
+  // while hard billing/quota errors stay excluded.
+  const normalized = text.replace(/\(e\.g\.\s*check quota\)/gi, "");
+  if (/rate.?limit|rate_limit|too many requests|resource.?exhausted|429/i.test(normalized) && !/quota|billing|balance|insufficient/i.test(normalized)) return "rate-limit";
   return undefined;
 }
 function cooldownForFailure(failure: ProviderFailure): number {
@@ -469,6 +473,41 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on("agent_end", async () => { await releasePermit(false, "agent-end"); });
   pi.on("session_shutdown", async () => { await releasePermit(false, "session-shutdown"); });
+
+  // Report in-flight Antigravity ACP 429/5xx retries to the permit daemon without
+  // releasing the active permit, so concurrent sessions back off immediately.
+  if (typeof pi.events?.on === "function") {
+    pi.events.on("antigravity:throttle", (raw: unknown) => {
+      const payload = raw as { provider?: string; model?: string; reason?: string; delayMs?: number } | undefined;
+      if (!payload?.reason) return;
+      const provider = payload.provider || "antigravity";
+      const decision = gateDecision(provider);
+      if (decision.kind !== "gate") return;
+      const synthetic = { stopReason: "error", errorMessage: payload.reason };
+      const failure = classifyProviderFailure(synthetic);
+      if (!failure) return;
+      const reportedRpm = failure === "rate-limit" ? parseReportedRpm(synthetic) : undefined;
+      const model = payload.model || activePermit?.model;
+      const cooldownMs = Math.max(
+        cooldownForFailure(failure),
+        typeof payload.delayMs === "number" && Number.isFinite(payload.delayMs)
+          ? Math.min(Math.round(payload.delayMs), 60_000)
+          : 0,
+      );
+      const port = activePermit?.port ?? decision.port;
+      void postJson(
+        port,
+        "/throttle",
+        {
+          reason: `acp-${failure}`,
+          cooldownMs,
+          ...(model ? { model } : {}),
+          ...(reportedRpm ? { reportedRpm } : {}),
+        },
+        5000,
+      ).catch(() => {});
+    });
+  }
 
   pi.registerCommand("gemini-permit", {
     description: "Show the Gemini permit gate status: /gemini-permit",

@@ -34,10 +34,16 @@ async function loadConfiguredGate(providerPorts) {
 
 async function hookHandlers(gate) {
   const handlers = new Map();
+  const events = new Map();
   await gate({
     on(name, handler) { handlers.set(name, handler); },
+    events: {
+      on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+      emit(name, data) { events.get(name)?.(data); },
+    },
     registerCommand() {},
   });
+  handlers.emitEvent = (name, data) => events.get(name)?.(data);
   return handlers;
 }
 
@@ -206,6 +212,7 @@ test("Google AI Ultra throttles transient failures without pacing plan failures"
   const handlers = await hookHandlers(permitGate);
   for (const [name, errorMessage, pathname, reason, cooldownMs] of [
     ["per-minute 429", "429 RESOURCE_EXHAUSTED: Per-minute request limit exceeded", "/throttle", "assistant-rate-limit", 10000],
+    ["Google gRPC 429 with e.g. check quota", "transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).", "/throttle", "assistant-rate-limit", 10000],
     ["monthly allowance 429", "429: You have reached your monthly Google AI Ultra allowance. Request ID: ab503cd.", "/release", "assistant-end"],
     ["model not on plan", "429: This model is not available on the Google AI Ultra plan", "/release", "assistant-end"],
     ["503 overload", "HTTP 503 from upstream", "/throttle", "assistant-overloaded", 8000],
@@ -219,6 +226,23 @@ test("Google AI Ultra throttles transient failures without pacing plan failures"
       assert.deepEqual(posts[1].body, { permitId: "permit", reason, ...(cooldownMs === undefined ? {} : { cooldownMs }) });
     });
   }
+
+  await t.test("in-flight antigravity:throttle event reports /throttle without releasing active permit", async () => {
+    posts.length = 0;
+    const ctx = { model: { provider: "antigravity", id: "gemini-4-neon" }, hasUI: false, signal: AbortSignal.timeout(1000) };
+    await handlers.get("before_provider_request")({}, ctx);
+    handlers.emitEvent("antigravity:throttle", {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      reason: "transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).",
+      delayMs: 12000,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(posts.map((post) => post.pathname), ["/acquire", "/throttle"]);
+    assert.deepEqual(posts[1].body, { reason: "acp-rate-limit", cooldownMs: 12000, model: "gemini-4-neon" });
+    await handlers.get("agent_end")({}, ctx);
+    assert.equal(posts[2].pathname, "/release");
+  });
 });
 
 test("granted permits keep their original port for renewal, release, throttling, and abort cleanup", async () => {

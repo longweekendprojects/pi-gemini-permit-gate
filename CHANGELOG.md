@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Classify Google's standard `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)` message as a transient rate limit instead of ignoring it as a billing quota error.
+- Listen for `antigravity:throttle` events from `pi-antigravity` so in-flight `agy acp` 429/5xx retries immediately trigger concurrency backoff and cooldown on the Antigravity permit pool.
+
 ## 0.1.3
 
 - Add a dedicated permit-gate pool for `antigravity` requests on port `8799` with adaptive concurrency, per-model RPM pacing, and incident backoff.
