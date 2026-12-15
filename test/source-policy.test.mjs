@@ -81,8 +81,12 @@ test("unmapped parents export their group", async () => {
 test("provider-port configuration distinguishes defaults, valid omissions, and invalid blocks", () => {
   const defaults = parseProviderPorts(undefined);
   assert.equal(defaults.kind, "valid");
-  assert.deepEqual([...defaults.ports], [["google-ai-ultra", 8798]]);
+  assert.deepEqual([...defaults.ports], [
+    ["google-ai-ultra", 8798],
+    ["antigravity", 8799],
+  ]);
   assert.deepEqual(gateDecision("google-ai-ultra", defaults), { kind: "gate", port: 8798 });
+  assert.deepEqual(gateDecision("antigravity", defaults), { kind: "gate", port: 8799 });
   assert.deepEqual(gateDecision("custom-provider", defaults), { kind: "bypass" });
   assert.deepEqual(gateDecision(undefined, defaults), { kind: "bypass" });
 
@@ -93,6 +97,7 @@ test("provider-port configuration distinguishes defaults, valid omissions, and i
     ["custom.pool", 65535],
   ]);
   assert.deepEqual(gateDecision("google-ai-ultra", explicit), { kind: "bypass" });
+  assert.deepEqual(gateDecision("antigravity", explicit), { kind: "bypass" });
   assert.deepEqual(gateDecision("alternate-provider", explicit), { kind: "bypass" });
   assert.deepEqual(gateDecision("custom-provider", explicit), { kind: "gate", port: 9001 });
 
@@ -100,6 +105,7 @@ test("provider-port configuration distinguishes defaults, valid omissions, and i
     const config = parseProviderPorts(value);
     assert.equal(config.kind, "invalid", `${value} must not retain a partial map`);
     assert.equal(gateDecision("google-ai-ultra", config).kind, "block", `${value} must block google-ai-ultra`);
+    assert.equal(gateDecision("antigravity", config).kind, "block", `${value} must block antigravity`);
   }
   const customConfig = parseProviderPorts("bad-entry, custom.pool:9001");
   assert.equal(customConfig.kind, "invalid");
@@ -113,7 +119,7 @@ test("malformed provider-port config blocks the default and named providers unti
   const beforeProviderRequest = handlers.get("before_provider_request");
   const errors = [];
 
-  for (const provider of ["google-ai-ultra", "custom-provider", "bad-entry"]) {
+  for (const provider of ["google-ai-ultra", "antigravity", "custom-provider", "bad-entry"]) {
     const controller = new AbortController();
     const statuses = [];
     const pending = beforeProviderRequest({}, {

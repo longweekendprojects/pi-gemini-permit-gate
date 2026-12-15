@@ -1,6 +1,6 @@
 # pi-gemini-permit-gate
 
-A shared concurrency gate for Google AI Ultra requests in [Pi](https://github.com/badlogic/pi-mono). By default it gates only `google-ai-ultra`, on `127.0.0.1:8798`.
+A shared concurrency gate for Gemini requests (`google-ai-ultra` and `antigravity`) in [Pi](https://github.com/badlogic/pi-mono). By default it gates `google-ai-ultra` on `127.0.0.1:8798` and `antigravity` on `127.0.0.1:8799`.
 
 ## Install
 
@@ -25,7 +25,7 @@ Live clients renew their permits. The daemon reclaims abandoned permits after fi
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `GEMINI_PERMIT_GATE_DISABLE` | `0` | Set to `1` to bypass the extension. |
-| `GEMINI_PERMIT_GATE_PROVIDER_PORTS` | `google-ai-ultra:8798` | Comma-separated provider-to-port map. Replaces the default. |
+| `GEMINI_PERMIT_GATE_PROVIDER_PORTS` | `google-ai-ultra:8798,antigravity:8799` | Comma-separated provider-to-port map. Replaces the default. |
 | `GEMINI_PERMIT_GATE_PORT` | `8798` | Port for a standalone daemon. Pi sets it from the provider map when launching a daemon. |
 | `GEMINI_PERMIT_GATE_GROUP` | Session ID | Inherited scheduling group for a recognized subagent. |
 | `GEMINI_PERMIT_GATE_MIN` | `2` | Normal concurrency floor. |

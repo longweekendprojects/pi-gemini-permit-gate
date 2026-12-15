@@ -33,7 +33,10 @@ import { fileURLToPath } from "node:url";
 import { LOCAL_HOST, localAuthorization } from "./local-request-auth.mjs";
 
 const DISABLED = process.env.GEMINI_PERMIT_GATE_DISABLE === "1";
-const DEFAULT_PROVIDER_PORTS = new Map<string, number>([["google-ai-ultra", 8798]]);
+const DEFAULT_PROVIDER_PORTS = new Map<string, number>([
+  ["google-ai-ultra", 8798],
+  ["antigravity", 8799],
+]);
 const BUILT_IN_GEMINI_PROVIDERS = new Set(DEFAULT_PROVIDER_PORTS.keys());
 
 export type ProviderPortConfig =
@@ -373,8 +376,8 @@ function classifyProviderFailure(message: any): ProviderFailure | undefined {
   if (message?.stopReason !== "error" || !message?.errorMessage) return undefined;
   const text = String(message.errorMessage);
   // Plan and allowance failures are not transient, even alongside a status code.
-  if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|monthly google ai ultra allowance reached|is not available on the google ai ultra plan/i.test(text)) return undefined;
-  if (/overloaded|service unavailable|bad gateway|internal error|500|502|503|504/i.test(text)) return "overloaded";
+  if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|monthly google ai ultra allowance reached|is not available on the google ai ultra plan|(?:weekly|five[- ]hour|5[- ]hour) limit/i.test(text)) return undefined;
+  if (/overloaded|service unavailable|bad gateway|internal error|high demand|capacity exhausted|500|502|503|504/i.test(text)) return "overloaded";
   if (/rate.?limit|rate_limit|too many requests|resource.?exhausted|429/i.test(text) && !/quota|billing|balance|insufficient/i.test(text)) return "rate-limit";
   return undefined;
 }

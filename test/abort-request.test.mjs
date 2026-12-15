@@ -39,7 +39,7 @@ test("a cancelled permit request rejects instead of crashing the process", async
     t.after(() => { if (server.listening) server.close(); });
     await new Promise((r) => server.once("listening", r));
     const { port } = server.address();
-    assert.ok(port < 8790 || port > 8798, "tests must not use a live daemon port");
+    assert.ok(port < 8790 || port > 8799, "tests must not use a live daemon port");
     const during = new AbortController();
     const pending = postJson(port, "/acquire", {}, 10_000, during.signal);
     setTimeout(() => during.abort(), 50);

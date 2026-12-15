@@ -25,7 +25,7 @@ async function unusedPort() {
   assert(address && typeof address === "object");
   const port = address.port;
   await new Promise((resolve) => server.close(resolve));
-  assert.ok(port < 8790 || port > 8798, "tests must not use a live daemon port");
+  assert.ok(port < 8790 || port > 8799, "tests must not use a live daemon port");
   return port;
 }
 
@@ -92,7 +92,7 @@ async function startDaemon(overrides = {}) {
   const port = overrides.GEMINI_PERMIT_GATE_PORT
     ? Number(overrides.GEMINI_PERMIT_GATE_PORT)
     : await unusedPort();
-  assert.ok(port < 8790 || port > 8798, "tests must not use a live daemon port");
+  assert.ok(port < 8790 || port > 8799, "tests must not use a live daemon port");
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "pi-gemini-permit-gate-test-"));
   const child = spawn(process.execPath, [daemonPath], {
     env: {

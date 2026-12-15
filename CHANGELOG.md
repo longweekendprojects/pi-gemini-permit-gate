@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- Add a dedicated permit-gate pool for `antigravity` requests on port `8799` with adaptive concurrency, per-model RPM pacing, and incident backoff.
+- Classify Antigravity capacity and demand errors as overloaded while leaving weekly and five-hour allowance errors out of transient backoff.
+
 ## 0.1.2
 
 - Add a per-model sliding-window RPM pacer (default 54 requests per 60 seconds, 90% of Google's 60 RPM per-model cap) without head-of-line blocking other Gemini models.
