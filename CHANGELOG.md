@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+- Park Antigravity permits during local tool execution and resume them at the front of the session group so nested subagents never deadlock at low concurrency while per-model RPM pacing still counts every tool round.
+- Isolate permit leases per extension session instance so concurrent in-process subagents never overwrite or release another session's lease, and release parked leases on provider or pool switches.
+- Coalesce repeat in-flight retry notifications per permit so one multi-retry turn reduces concurrency once instead of collapsing the pool, and tune port `8799` defaults to initial concurrency 3, ceiling 6, and 24 RPM per model.
+
 ## 0.1.4
 
 - Classify Google's standard `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)` message as a transient rate limit instead of ignoring it as a billing quota error.

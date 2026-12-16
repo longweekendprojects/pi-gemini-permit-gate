@@ -61,7 +61,8 @@ function request(port, method, pathname, payload, extraHeaders = {}) {
 }
 
 const getHealth = (port) => request(port, "GET", "/health").then((response) => response.body);
-const acquire = (port, group, session = group, model) => request(port, "POST", "/acquire", { group, session, ...(model ? { model } : {}) });
+const acquire = (port, group, session = group, model, resumePermitId) => request(port, "POST", "/acquire", { group, session, model, resumePermitId });
+const park = (port, permitId) => request(port, "POST", "/park", { permitId });
 const renew = (port, permitId) => request(port, "POST", "/renew", { permitId });
 const release = (port, permitId) => request(port, "POST", "/release", { permitId });
 const readDaemonLog = (home) => fs.readFile(path.join(home, "agent", "gemini-permit-gate", "permit-daemon.log"), "utf8");
@@ -88,10 +89,8 @@ function exited(child) {
   return new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
 }
 
-async function startDaemon(overrides = {}) {
-  const port = overrides.GEMINI_PERMIT_GATE_PORT
-    ? Number(overrides.GEMINI_PERMIT_GATE_PORT)
-    : await unusedPort();
+async function startDaemon(overrides = {}, listenPort = Number(overrides.GEMINI_PERMIT_GATE_PORT)) {
+  const port = listenPort || await unusedPort();
   assert.ok(port < 8790 || port > 8799, "tests must not use a live daemon port");
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "pi-gemini-permit-gate-test-"));
   const child = spawn(process.execPath, [daemonPath], {
@@ -243,17 +242,17 @@ test("a local token creation failure reaches the daemon log", async (t) => {
   await waitFor(async () => (await readDaemonLog(daemon.home)).includes("Could not create the local permit token"), "token creation failure did not reach the daemon log", 1_000);
 });
 
-test("shipped defaults keep several requests in flight and report version 3 health", async (t) => {
+test("shipped defaults keep several requests in flight and report version 4 health", async (t) => {
   const daemon = await startDaemon();
   t.after(() => daemon.stop());
 
   const { startedAt, ...health } = await getHealth(daemon.port);
   assert.equal(new Date(startedAt).toISOString(), startedAt);
   assert.deepEqual(health, {
-    ok: true, version: 3, active: 0, min: 2, absoluteMin: 1, current: 6, max: 12,
+    ok: true, version: 4, active: 0, parked: 0, min: 2, absoluteMin: 1, current: 6, max: 12,
     incident: false, recentThrottles: 0, cooldownMsRemaining: 0, queued: 0, oldestWaitMs: 0, groups: {},
     modelRpm: 54, modelRpmWindowMs: 60000, models: {},
-    granted: 0, released: 0, cancelled: 0, expired: 0, throttles: 0, peakActive: 0, peakQueued: 0,
+    granted: 0, resumed: 0, released: 0, cancelled: 0, expired: 0, throttles: 0, peakActive: 0, peakQueued: 0,
     peakOldestWaitMs: 0, localRejectionsByStatus: {}, localControlPostsWithoutValidToken: 0,
   });
 
@@ -273,6 +272,29 @@ test("shipped defaults keep several requests in flight and report version 3 heal
   assert.equal(busy.peakActive, 6);
 
   for (const holder of holders) await release(daemon.port, holder.body.permitId);
+});
+
+test("port 8799 takes the tighter Antigravity concurrency, RPM, and lease defaults", async (t) => {
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "permit-antigravity-defaults-"));
+  t.after(() => fs.rm(scratch, { recursive: true, force: true }));
+  const port = await unusedPort();
+  const preload = path.join(scratch, "scratch-listener.cjs");
+  // Select the production envelope without ever binding the live port.
+  await fs.writeFile(preload, `
+    const { Server } = require("node:http");
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function(port, ...args) {
+      if (port !== 8799) throw new Error("expected the Antigravity pool");
+      return listen.call(this, ${port}, ...args);
+    };
+  `);
+  const daemon = await startDaemon({ GEMINI_PERMIT_GATE_PORT: "8799", NODE_OPTIONS: `--require=${JSON.stringify(preload)}` }, port);
+  t.after(() => daemon.stop());
+
+  const { current, max, modelRpm } = await getHealth(port);
+  assert.deepEqual({ current, max, modelRpm }, { current: 3, max: 6, modelRpm: 24 });
+  const held = await acquire(port, "antigravity");
+  assert.equal(held.body.permitTtlMs, 90000);
 });
 
 test("an isolated failure respects the throughput floor; a sustained outage backs off past it", async (t) => {
@@ -375,6 +397,36 @@ test("daemon enforces one permit and schedules orchestration roots round-robin",
   assert.equal(finalHealth.groups.D.granted, 2);
 });
 
+test("parking at current=1 lets a child run and resumes the parent with another RPM grant", async (t) => {
+  const daemon = await startDaemon(SERIALIZED);
+  t.after(() => daemon.stop());
+  const { port } = daemon;
+  const model = "gemini-4-neon";
+  const parent = (await acquire(port, "root", "parent", model)).body.permitId;
+  const child = acquire(port, "root", "child", model);
+  await waitForQueued(port, 1);
+
+  assert.equal((await park(port, parent)).body.ok, true);
+  const childPermit = (await child).body.permitId;
+  assert.equal((await getHealth(port)).parked, 1);
+
+  const peer = acquire(port, "root", "peer", model);
+  await waitForQueued(port, 1);
+  const continuation = acquire(port, "root", "parent", model, parent);
+  await waitForQueued(port, 2);
+  await release(port, childPermit);
+
+  const next = await Promise.race([continuation, peer]);
+  assert.equal(next.body.permitId, parent, "the resuming parent must lead its group's queue");
+  const { active, parked, queued, granted, resumed, models, peakActive } = await getHealth(port);
+  assert.deepEqual({ active, parked, queued, granted, resumed, peakActive }, {
+    active: 1, parked: 0, queued: 1, granted: 2, resumed: 1, peakActive: 1,
+  });
+  assert.equal(models[model].used, 3, "parent, child, and continuation each use an RPM slot");
+  await release(port, parent);
+  await release(port, (await peer).body.permitId);
+});
+
 test("releases a grant when its queued client disconnects before the response flushes", async (t) => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "pi-gemini-permit-gate-test-"));
   const preload = path.join(home, "delay-grant-response.cjs");
@@ -431,6 +483,30 @@ test("throttle paces the next grant and unknown releases are idempotent", async 
   assert.equal(health.queued, 0);
 });
 
+test("eight retries across parking and resumption count as one failure but still pace the pool", async (t) => {
+  const daemon = await startDaemon({ GEMINI_PERMIT_GATE_START: "3" });
+  t.after(() => daemon.stop());
+  const { port } = daemon;
+  const model = "gemini-4-neon";
+  const permitId = (await acquire(port, "root", "prompt", model)).body.permitId;
+  const retry = (controls) => request(port, "POST", "/throttle", {
+    permitId, release: false, reason: "acp-rate-limit", cooldownMs: 1000, ...controls,
+  });
+
+  await retry();
+  assert.equal((await park(port, permitId)).body.ok, true, "the retry must not release the permit");
+  for (let i = 0; i < 6; i++) await retry();
+  assert.equal((await acquire(port, "root", "prompt", model, permitId)).body.permitId, permitId);
+  const last = await retry({ cooldownMs: 12000, reportedRpm: 30 });
+  assert.ok(last.body.cooldownMsRemaining > 10000, "coalesced retries must refresh cooldown");
+
+  const { active, current, incident, recentThrottles, throttles, models } = await getHealth(port);
+  assert.deepEqual({ active, current, incident, recentThrottles, throttles }, {
+    active: 1, current: 2, incident: false, recentThrottles: 1, throttles: 8,
+  });
+  assert.equal(models[model].limit, 27, "coalesced retries still tighten the model cap");
+});
+
 test("renewed leases never expire by request age, while abandoned leases are reclaimed", async (t) => {
   const daemon = await startDaemon({ ...SERIALIZED, GEMINI_PERMIT_GATE_PERMIT_TTL_MS: "100" });
   t.after(() => daemon.stop());
@@ -457,22 +533,34 @@ test("renewed leases never expire by request age, while abandoned leases are rec
   assert.equal(swept.expired, 1);
   const next = await waiting;
   assert.equal(next.status, 200);
-  await release(daemon.port, next.body.permitId);
+  const parkedId = next.body.permitId;
+  assert.equal((await park(daemon.port, parkedId)).body.ok, true);
+  assert.equal((await renew(daemon.port, parkedId)).body.ok, true);
+  await delay(130);
+  const afterParkedExpiry = await getHealth(daemon.port);
+  assert.equal(afterParkedExpiry.parked, 0);
+  assert.equal(afterParkedExpiry.expired, 2);
+  const fresh = await acquire(daemon.port, "root", "next-client", undefined, parkedId);
+  assert.ok(fresh.body.permitId && fresh.body.permitId !== parkedId);
 });
 
-test("SIGTERM drains queued clients with an explicit retry response", async () => {
+test("authenticated shutdown drains queued clients with an explicit retry response", async (t) => {
   const daemon = await startDaemon(SERIALIZED);
+  t.after(() => daemon.stop());
   const first = await acquire(daemon.port, "active");
   assert(first.body.permitId);
   const waiting = acquire(daemon.port, "queued");
   await waitForQueued(daemon.port, 1);
 
-  daemon.child.kill("SIGTERM");
+  const dir = path.join(daemon.home, "agent", "gemini-permit-gate");
+  const token = await fs.readFile(path.join(dir, "local-token"), "utf8");
+  await fs.writeFile(path.join(dir, "require-local-token.on"), "");
+  assert.equal((await request(daemon.port, "POST", "/shutdown", {})).status, 401);
+  assert.deepEqual((await request(daemon.port, "POST", "/shutdown", {}, { authorization: `Bearer ${token}` })).body, { ok: true });
   const response = await waiting;
   assert.equal(response.status, 503);
   assert.equal(response.body.retry, true);
-  await exited(daemon.child);
-  await fs.rm(daemon.home, { recursive: true, force: true });
+  assert.equal((await exited(daemon.child)).code, 0);
 });
 
 test("a second daemon on the same port exits cleanly without replacing the first", async (t) => {

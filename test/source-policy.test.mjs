@@ -72,6 +72,7 @@ test("unmapped parents export their group", async () => {
   });
   const previousGroup = process.env.GEMINI_PERMIT_GATE_GROUP;
   try {
+    process.env.GEMINI_PERMIT_GATE_GROUP = "stale-inherited-root";
     await handlers.get("session_start")({}, {
       ...context("local-root"),
       model: { provider: "local-model" },
@@ -195,7 +196,7 @@ test("empty and duplicate provider-port maps block dispatch and identify the bad
 test("Google AI Ultra throttles transient failures without pacing plan failures", async (t) => {
   isolateAgentDirectory(t);
   t.mock.method(http, "get", (_url, _options, onResponse) => {
-    onResponse(Readable.from(['{"ok":true}']));
+    onResponse(Readable.from(['{"ok":true,"version":4}']));
     return new PassThrough();
   });
   const posts = [];
@@ -239,18 +240,92 @@ test("Google AI Ultra throttles transient failures without pacing plan failures"
     });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(posts.map((post) => post.pathname), ["/acquire", "/throttle"]);
-    assert.deepEqual(posts[1].body, { reason: "acp-rate-limit", cooldownMs: 12000, model: "gemini-4-neon" });
+    assert.deepEqual(posts[1].body, { permitId: "permit", release: false, reason: "acp-rate-limit", cooldownMs: 12000, model: "gemini-4-neon" });
     await handlers.get("agent_end")({}, ctx);
     assert.equal(posts[2].pathname, "/release");
   });
 });
 
+test("in-process factories keep separate permits through tool rounds and provider switches", async (t) => {
+  isolateAgentDirectory(t);
+  const previousGroup = process.env.GEMINI_PERMIT_GATE_GROUP;
+  t.after(() => {
+    if (previousGroup === undefined) delete process.env.GEMINI_PERMIT_GATE_GROUP;
+    else process.env.GEMINI_PERMIT_GATE_GROUP = previousGroup;
+  });
+  const agyPort = "18799";
+  const ultraPort = "18798";
+  const { default: gate } = await loadConfiguredGate(`antigravity:${agyPort},google-ai-ultra:${ultraPort}`);
+  t.mock.method(http, "get", (_url, _options, onResponse) => {
+    onResponse(Readable.from(['{"ok":true,"version":4}']));
+    return new PassThrough();
+  });
+  const posts = [];
+  t.mock.method(http, "request", (url, _options, onResponse) => {
+    const { port, pathname } = new URL(url);
+    const request = new PassThrough();
+    let json = "";
+    request.on("data", (chunk) => { json += chunk; });
+    request.on("finish", () => {
+      const body = JSON.parse(json);
+      posts.push({ port, pathname, body });
+      const response = pathname === "/acquire"
+        ? { permitId: body.resumePermitId ?? `${port}-${body.session}` }
+        : { ok: true };
+      onResponse(Readable.from([JSON.stringify(response)]));
+    });
+    return request;
+  });
+  const parent = await hookHandlers(gate);
+  const child = await hookHandlers(gate);
+  const agy = { provider: "antigravity", id: "gemini-4-neon" };
+  const parentCtx = { ...context("parent"), model: agy, hasUI: true, ui: { setStatus() {} }, signal: AbortSignal.timeout(2000) };
+  const childCtx = { ...context("child"), model: agy, hasUI: false, signal: AbortSignal.timeout(2000) };
+  await parent.get("session_start")({}, parentCtx);
+  await child.get("session_start")({}, childCtx);
+  assert.equal(process.env.GEMINI_PERMIT_GATE_GROUP, "parent");
+
+  await Promise.all([
+    parent.get("before_provider_request")({}, parentCtx),
+    child.get("before_provider_request")({}, childCtx),
+  ]);
+  assert.deepEqual(posts.splice(0).map(({ port, pathname, body }) => [port, pathname, body.group, body.session]).sort(), [
+    [agyPort, "/acquire", "child", "child"],
+    [agyPort, "/acquire", "parent", "parent"],
+  ]);
+
+  const toolUse = { message: { role: "assistant", stopReason: "toolUse", provider: "antigravity" } };
+  await parent.get("message_end")(toolUse, parentCtx);
+  await child.get("agent_end")({}, childCtx);
+  await parent.get("before_provider_request")({}, parentCtx);
+  assert.deepEqual(posts.splice(0).map(({ port, pathname, body }) => [port, pathname, body.permitId ?? body.resumePermitId]), [
+    [agyPort, "/park", `${agyPort}-parent`],
+    [agyPort, "/release", `${agyPort}-child`],
+    [agyPort, "/acquire", `${agyPort}-parent`],
+  ]);
+
+  await parent.get("message_end")(toolUse, parentCtx);
+  await parent.get("before_provider_request")({}, { ...parentCtx, model: { provider: "google-ai-ultra" } });
+  await parent.get("before_provider_request")({}, { ...parentCtx, model: { provider: "anthropic" } });
+  assert.deepEqual(posts.map(({ port, pathname, body }) => [port, pathname, body.permitId, body.reason]), [
+    [agyPort, "/park", `${agyPort}-parent`, undefined],
+    [agyPort, "/release", `${agyPort}-parent`, "pool-switch"],
+    [ultraPort, "/acquire", undefined, undefined],
+    [ultraPort, "/release", `${ultraPort}-parent`, "provider-switch"],
+  ]);
+  await parent.get("session_shutdown")({}, parentCtx);
+});
+
 test("granted permits keep their original port for renewal, release, throttling, and abort cleanup", async () => {
   const calls = [];
-  const post = async (port, pathName, body, timeoutMs) => { calls.push({ port, pathName, body, timeoutMs }); };
+  const post = async (port, pathName, body, timeoutMs) => {
+    calls.push({ port, pathName, body, timeoutMs });
+    if (pathName === "/renew") return { ok: false };
+  };
   const permit = { permitId: "granted-on-custom-port", port: 9001 };
 
   await renewPermit(permit, post);
+  assert.equal(permit.lostLease, true, "a negative renewal marks the old lease lost");
   await releaseGrantedPermit(permit, false, "assistant-end", undefined, post);
   await releaseGrantedPermit(permit, true, "assistant-rate-limit", 1000, post);
 

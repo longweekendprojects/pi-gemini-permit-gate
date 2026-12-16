@@ -2,7 +2,7 @@
 
 ## Development
 
-Run `npm test` before committing runtime changes. Add a regression test for a bug fix. Keep tests on scratch agent directories and non-default ports. Preserve fail-closed permit acquisition, group fairness, local request authentication and the version 3 `/health` schema.
+Run `npm test` before committing runtime changes. Add a regression test for a bug fix. Keep tests on scratch agent directories and non-default ports. Preserve fail-closed permit acquisition, group fairness, local request authentication and the version 4 `/health` schema.
 
 ## Releases
 

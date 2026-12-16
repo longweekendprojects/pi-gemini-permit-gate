@@ -12,51 +12,60 @@ import crypto from "node:crypto";
 import { LOCAL_HOST, localAuthDirectory, localRequestGuard } from "./local-request-auth.mjs";
 
 const PORT = parseInt(process.env.GEMINI_PERMIT_GATE_PORT || "8798", 10);
+const IS_ANTIGRAVITY_POOL = PORT === 8799;
+function envInt(baseName, portFallback) {
+  const suffix = baseName.slice("GEMINI_PERMIT_GATE_".length);
+  return parseInt(process.env[`${baseName}_${PORT}`]
+    ?? process.env[`GEMINI_PERMIT_GATE_${PORT}_${suffix}`]
+    ?? process.env[baseName]
+    ?? String(portFallback), 10);
+}
 // Concurrency is adaptive, not fixed. MIN is a throughput floor: a queue that
 // never runs more than one request in flight cannot exceed one request per
 // service time, so a burst of provider errors must never collapse the gate into
 // a single serialized stream. Throttles walk concurrency down toward MIN and
 // clean windows walk it back up toward MAX.
-const MIN = Math.max(1, parseInt(process.env.GEMINI_PERMIT_GATE_MIN || "2", 10));
-const MAX = Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_MAX || "12", 10));
+const MIN = Math.max(1, envInt("GEMINI_PERMIT_GATE_MIN", 2));
+const MAX = Math.max(MIN, envInt("GEMINI_PERMIT_GATE_MAX", IS_ANTIGRAVITY_POOL ? 6 : 12));
 // MIN protects throughput against a service-time spike. It must not protect
 // throughput against a provider outage: when failures are sustained, continuing
 // to push two requests at a failing provider produces neither completed work nor
 // a recovering provider. Sustained failure unlocks a deeper floor.
-const ABSOLUTE_MIN = Math.max(1, Math.min(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_ABSOLUTE_MIN || "1", 10)));
-const INCIDENT_THRESHOLD = Math.max(2, parseInt(process.env.GEMINI_PERMIT_GATE_INCIDENT_THRESHOLD || "3", 10));
-const INCIDENT_WINDOW_MS = Math.max(1000, parseInt(process.env.GEMINI_PERMIT_GATE_INCIDENT_WINDOW_MS || "120000", 10));
+const ABSOLUTE_MIN = Math.max(1, Math.min(MIN, envInt("GEMINI_PERMIT_GATE_ABSOLUTE_MIN", 1)));
+const INCIDENT_THRESHOLD = Math.max(2, envInt("GEMINI_PERMIT_GATE_INCIDENT_THRESHOLD", 3));
+const INCIDENT_WINDOW_MS = Math.max(1000, envInt("GEMINI_PERMIT_GATE_INCIDENT_WINDOW_MS", 120000));
 // During an incident a longer pause is correct: the cost of waiting is bounded,
 // while the cost of retrying into an outage is wasted turns and more errors.
-const INCIDENT_MAX_COOLDOWN_MS = Math.max(1000, parseInt(process.env.GEMINI_PERMIT_GATE_INCIDENT_MAX_COOLDOWN_MS || "60000", 10));
+const INCIDENT_MAX_COOLDOWN_MS = Math.max(1000, envInt("GEMINI_PERMIT_GATE_INCIDENT_MAX_COOLDOWN_MS", 60000));
 // Ramping back up mid-incident is what produced the observed 2->3->2 flapping,
 // so recovery demands a longer quiet period than an ordinary clean window.
-const INCIDENT_RECOVERY_FACTOR = Math.max(1, parseInt(process.env.GEMINI_PERMIT_GATE_INCIDENT_RECOVERY_FACTOR || "3", 10));
-let current = Math.min(MAX, Math.max(MIN, parseInt(process.env.GEMINI_PERMIT_GATE_START || "6", 10)));
+const INCIDENT_RECOVERY_FACTOR = Math.max(1, envInt("GEMINI_PERMIT_GATE_INCIDENT_RECOVERY_FACTOR", 3));
+let current = Math.min(MAX, Math.max(MIN, envInt("GEMINI_PERMIT_GATE_START", IS_ANTIGRAVITY_POOL ? 3 : 6)));
 // A cooldown pauses every lane, so it is priced in seconds. Provider faults are
 // retried; queue time is not recoverable.
-const COOLDOWN_MS = Math.max(1000, parseInt(process.env.GEMINI_PERMIT_GATE_COOLDOWN_MS || "5000", 10));
+const COOLDOWN_MS = Math.max(1000, envInt("GEMINI_PERMIT_GATE_COOLDOWN_MS", 5000));
 // Hard ceiling on any single cooldown, so one throttle (or a stale client that
 // still asks for a multi-minute cooldown) can never freeze an idle lane for
 // minutes. A throttle paces the next grant; it does not take the lane offline.
-const MAX_COOLDOWN_MS = Math.max(1000, parseInt(process.env.GEMINI_PERMIT_GATE_MAX_COOLDOWN_MS || "15000", 10));
-const INCREASE_AFTER_MS = Math.max(10000, parseInt(process.env.GEMINI_PERMIT_GATE_INCREASE_AFTER_MS || "60000", 10));
+const MAX_COOLDOWN_MS = Math.max(1000, envInt("GEMINI_PERMIT_GATE_MAX_COOLDOWN_MS", 15000));
+const INCREASE_AFTER_MS = Math.max(10000, envInt("GEMINI_PERMIT_GATE_INCREASE_AFTER_MS", 60000));
 // A granted permit whose client stops renewing is auto-reclaimed after this
 // long. Live clients renew while their provider request runs, so request age
 // alone never creates a second concurrent grant.
-const PERMIT_TTL_MS = Math.max(0, parseInt(process.env.GEMINI_PERMIT_GATE_PERMIT_TTL_MS || "300000", 10));
+const PERMIT_TTL_MS = Math.max(0, envInt("GEMINI_PERMIT_GATE_PERMIT_TTL_MS", IS_ANTIGRAVITY_POOL ? 90000 : 300000));
 // Google AI Ultra enforces per-model requests-per-minute limits (for example,
 // 60 RPM on gemini-4-carbon) across the whole account. Pacing each model to 90%
 // of that ceiling prevents fast tool-call fanouts from tripping 429s while
 // leaving headroom for other machines on the same account. Set to 0 to disable.
-const MODEL_RPM = Math.max(0, parseInt(process.env.GEMINI_PERMIT_GATE_MODEL_RPM || "54", 10));
-const MODEL_RPM_WINDOW_MS = Math.max(100, parseInt(process.env.GEMINI_PERMIT_GATE_MODEL_RPM_WINDOW_MS || "60000", 10));
+const MODEL_RPM = Math.max(0, envInt("GEMINI_PERMIT_GATE_MODEL_RPM", IS_ANTIGRAVITY_POOL ? 24 : 54));
+const MODEL_RPM_WINDOW_MS = Math.max(100, envInt("GEMINI_PERMIT_GATE_MODEL_RPM_WINDOW_MS", 60000));
 const LOG = path.join(localAuthDirectory(), "permit-daemon.log");
 const { rejectLocalRequest, stats: localAuthStats, directory: tokenDirectory } = localRequestGuard(log);
 
 const stats = {
   startedAt: new Date().toISOString(),
   granted: 0,
+  resumed: 0,
   released: 0,
   cancelled: 0,
   expired: 0,
@@ -66,7 +75,8 @@ const stats = {
   peakOldestWaitMs: 0,
 };
 
-const active = new Map(); // permitId -> {group, session, model, grantedAt, renewedAt}
+const active = new Map(); // permitId -> {group, session, model, grantedAt, renewedAt, throttled}
+const parked = new Map(); // same lease, but not using an active slot
 const lanes = new Map(); // group -> request[]
 const grantsByGroup = new Map(); // group -> cumulative grants, for round-robin fairness auditing
 const modelGrants = new Map(); // model -> grant timestamps inside MODEL_RPM_WINDOW_MS
@@ -163,7 +173,7 @@ function snapshot() {
     queued += q.length;
     const entry = ensure(g);
     entry.queued = q.length;
-    entry.oldestWaitMs = now - q[0].enqueuedAt;
+    entry.oldestWaitMs = now - q.reduce((oldest, req) => Math.min(oldest, req.enqueuedAt), now);
     entry.sessions = [...new Set(q.map((r) => r.session))];
     oldestWaitMs = Math.max(oldestWaitMs, entry.oldestWaitMs);
   }
@@ -196,11 +206,12 @@ function schedulePump(ms) {
 // Queues are keyed by orchestration group, not by session. A parent and every
 // subagent it spawns share one queue, so a wide fanout can no longer create
 // extra scheduling identities and outvote another top-level session.
-function enqueue(group, session, model, res) {
-  const req = { group, session, model, enqueuedAt: Date.now(), res, done: false };
+function enqueue(group, session, model, res, resume) {
+  const req = { group, session, model, enqueuedAt: Date.now(), res, resume, done: false };
   let q = lanes.get(group);
   if (!q) { q = []; lanes.set(group, q); }
-  q.push(req);
+  if (resume) q.unshift(req);
+  else q.push(req);
   if (!rr.includes(group)) rr.push(group);
   req.cancel = () => {
     if (req.permitId) {
@@ -257,13 +268,16 @@ function pump() {
         continue;
       }
       req.done = true;
-      const permitId = crypto.randomUUID();
+      const permitId = req.resume?.permitId ?? crypto.randomUUID();
       const grantedAt = Date.now();
       req.permitId = permitId;
-      active.set(permitId, { group, session: req.session, model: req.model, grantedAt, renewedAt: grantedAt });
+      active.set(permitId, { group, session: req.session, model: req.model, grantedAt, renewedAt: grantedAt, throttled: req.resume?.throttled ?? false });
       recordModelGrant(req.model, grantedAt);
-      stats.granted++;
-      grantsByGroup.set(group, (grantsByGroup.get(group) || 0) + 1);
+      if (req.resume) stats.resumed++;
+      else {
+        stats.granted++;
+        grantsByGroup.set(group, (grantsByGroup.get(group) || 0) + 1);
+      }
       stats.peakActive = Math.max(stats.peakActive, active.size);
       req.res.once("finish", () => { req.responseFinished = true; req.res.removeListener("close", req.cancel); });
       json(req.res, 200, { ok: true, permitId, waitedMs: grantedAt - req.enqueuedAt, current, max: MAX, permitTtlMs: PERMIT_TTL_MS });
@@ -289,26 +303,37 @@ function maybeIncrease() {
   log(`clean window: concurrency ${before} -> ${current}`);
   pump();
 }
+function heldPermit(permitId) {
+  return active.get(permitId) ?? parked.get(permitId);
+}
 function renewPermit(permitId) {
-  const info = permitId ? active.get(permitId) : undefined;
+  const info = heldPermit(permitId);
   if (!info) return false;
   info.renewedAt = Date.now();
   return true;
 }
-function releasePermit(permitId) {
-  if (!permitId || !active.has(permitId)) return false;
+function parkPermit(permitId) {
+  const info = active.get(permitId);
+  if (!info) return renewPermit(permitId);
   active.delete(permitId);
+  info.renewedAt = Date.now();
+  parked.set(permitId, info);
+  pump();
+  return true;
+}
+function releasePermit(permitId) {
+  if (!(active.delete(permitId) || parked.delete(permitId))) return false;
   stats.released++;
   maybeIncrease();
   pump();
   return true;
 }
-function throttle(reason, cooldownMs = COOLDOWN_MS) {
+function throttle(reason, cooldownMs = COOLDOWN_MS, { decrement = true } = {}) {
   // Bound every cooldown to MAX_COOLDOWN_MS. This is the backstop that keeps a
   // single throttle (or several sessions each reporting one) from compounding
   // into a multi-minute freeze of an otherwise idle lane.
   const now = Date.now();
-  throttleTimes.push(now);
+  if (decrement) throttleTimes.push(now);
   const incident = incidentActive(now);
   const requested = Math.max(1000, Number(cooldownMs) || COOLDOWN_MS);
   // Back off harder the longer an incident persists, bounded by the incident cap.
@@ -324,22 +349,24 @@ function throttle(reason, cooldownMs = COOLDOWN_MS) {
   const floor = incident ? ABSOLUTE_MIN : MIN;
   // Never let reasserting a higher normal floor turn a failure report into an
   // increase. Climbing back is the clean-window path's job, not a throttle's.
-  current = Math.min(current, Math.max(floor, current - 1));
+  if (decrement) current = Math.min(current, Math.max(floor, current - 1));
   log(`throttle(${reason}): concurrency ${before} -> ${current}; cooldown ${effectiveCooldownMs}ms${incident ? `; incident (${throttleTimes.length} throttles/${Math.round(INCIDENT_WINDOW_MS / 1000)}s, floor ${floor})` : ""}`);
-  schedulePump(effectiveCooldownMs);
+  schedulePump(cooldownUntil - now);
 }
 function sweepStalePermits() {
   if (!PERMIT_TTL_MS) return;
   const now = Date.now();
   let expired = 0;
-  for (const [permitId, info] of active) {
-    if (now - info.renewedAt > PERMIT_TTL_MS) {
-      active.delete(permitId);
-      stats.expired++;
-      expired++;
+  for (const permits of [active, parked]) {
+    for (const [permitId, info] of permits) {
+      if (now - info.renewedAt > PERMIT_TTL_MS) {
+        permits.delete(permitId);
+        expired++;
+      }
     }
   }
   if (expired) {
+    stats.expired += expired;
     log(`reclaimed ${expired} unrenewed permit(s) older than ${PERMIT_TTL_MS}ms`);
     maybeIncrease();
     pump();
@@ -352,17 +379,28 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     sweepStalePermits();
     const s = snapshot();
-    json(res, 200, { ok: true, version: 3, active: active.size, min: MIN, absoluteMin: ABSOLUTE_MIN, current, max: MAX, incident: incidentActive(), recentThrottles: throttleTimes.length, cooldownMsRemaining: Math.max(0, cooldownUntil - Date.now()), ...s, ...stats, ...localAuthStats });
+    json(res, 200, { ok: true, version: 4, active: active.size, parked: parked.size, min: MIN, absoluteMin: ABSOLUTE_MIN, current, max: MAX, incident: incidentActive(), recentThrottles: throttleTimes.length, cooldownMsRemaining: Math.max(0, cooldownUntil - Date.now()), ...s, ...stats, ...localAuthStats });
     return;
   }
   if (req.method === "POST" && req.url === "/acquire") {
     const b = await body(req);
-    const session = String(b.session || "unknown");
-    // A client that predates grouping sends only a session; treat it as its own
-    // group so an older session still schedules fairly against grouped ones.
-    const group = String(b.group || session);
+    const resumePermitId = typeof b.resumePermitId === "string" ? b.resumePermitId : undefined;
+    const resume = parked.get(resumePermitId);
     const model = normalizeModel(b.model);
-    enqueue(group, session, model, res);
+    if (resume) {
+      parked.delete(resumePermitId);
+      enqueue(resume.group, resume.session, model ?? resume.model, res, { permitId: resumePermitId, throttled: resume.throttled });
+    } else {
+      const session = String(b.session || "unknown");
+      // A client that predates grouping sends only a session; treat it as its own
+      // group so an older session still schedules fairly against grouped ones.
+      enqueue(String(b.group || session), session, model, res);
+    }
+    return;
+  }
+  if (req.method === "POST" && req.url === "/park") {
+    const b = await body(req);
+    json(res, 200, { ok: parkPermit(b.permitId) });
     return;
   }
   if (req.method === "POST" && req.url === "/renew") {
@@ -377,13 +415,21 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && req.url === "/throttle") {
     const b = await body(req);
-    const model = normalizeModel(b.model) ?? active.get(b.permitId)?.model;
+    const held = heldPermit(b.permitId);
+    const model = normalizeModel(b.model) ?? held?.model;
     tightenModelCap(model, b.reportedRpm);
     // Set cooldown before releasing the permit so no queued request can slip
-    // through in the tiny window between release and throttle.
-    throttle(String(b.reason || "unknown"), b.cooldownMs);
-    if (b.permitId) releasePermit(b.permitId);
+    // through in the tiny window between release and throttle. Repeat reports
+    // from one prompt pace the pool without counting as separate failures.
+    throttle(String(b.reason || "unknown"), b.cooldownMs, { decrement: !held?.throttled });
+    if (held) held.throttled = true;
+    if (b.permitId && b.release !== false) releasePermit(b.permitId);
     json(res, 200, { ok: true, current, cooldownMsRemaining: Math.max(0, cooldownUntil - Date.now()) });
+    return;
+  }
+  if (req.method === "POST" && req.url === "/shutdown") {
+    json(res, 200, { ok: true });
+    gracefulExit();
     return;
   }
   json(res, 404, { ok: false, error: "not found" });
